@@ -4,7 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
@@ -16,23 +21,44 @@ import (
 	"github.com/IFA-01/messenger/internal/repository/queries"
 )
 
+const (
+	dbPingTimeout   = 5 * time.Second
+	shutdownTimeout = 10 * time.Second
+)
+
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run starts the server and blocks until it fails or ctx is cancelled, then
+// shuts down gracefully. Errors are returned instead of calling log.Fatal so
+// that deferred cleanup always runs.
+func run(ctx context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatal("failed to load config:", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 
-	ctx := context.Background()
 	dbpool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Fatal("failed to connect to DB:", err)
+		return fmt.Errorf("create DB pool: %w", err)
 	}
 	defer dbpool.Close()
 
-	q := queries.New(dbpool)
+	// pgxpool.New does not connect, so check the database is reachable now
+	// rather than on the first request.
+	pingCtx, cancelPing := context.WithTimeout(ctx, dbPingTimeout)
+	defer cancelPing()
+	if err := dbpool.Ping(pingCtx); err != nil {
+		return fmt.Errorf("connect to DB: %w", err)
+	}
 
-	fmt.Println("Server is Up:")
-	fmt.Printf("Server is on port: %s\n", cfg.ServerPort)
+	q := queries.New(dbpool)
 
 	r := chi.NewRouter()
 
@@ -46,7 +72,6 @@ func main() {
 	r.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("pong"))
 	})
-	r.Get("/err", handlers.HandleErr)
 
 	//routes
 	r.Route("/v1", func(r chi.Router) {
@@ -57,12 +82,48 @@ func main() {
 			r.Use(middleware.AuthMiddleWare(cfg.JWTSecret))
 
 			r.Get("/users/me", handlers.HandleGetUser(q))
-			r.Post("/chats", handlers.HandleCreateChat(q))
+			r.Post("/chats", handlers.HandleCreateChat(dbpool, q))
 			r.Get("/chats", handlers.HandleListChats(q))
 
 			r.Post("/messages", handlers.HandleCreateMessage(q))
 			r.Get("/messages/{chatID}", handlers.HandleListMessages(q))
 		})
 	})
-	http.ListenAndServe(":"+cfg.ServerPort, r)
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.ServerPort,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	// Bind before logging, so a busy port is reported as an error and never as "listening".
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	log.Printf("server listening on %s", srv.Addr)
+
+	serverErr := make(chan error, 1)
+	go func() {
+		serverErr <- srv.Serve(listener)
+	}()
+
+	select {
+	case err := <-serverErr:
+		return fmt.Errorf("server: %w", err)
+	case <-ctx.Done():
+	}
+
+	log.Println("shutting down")
+
+	// ctx is already cancelled here, so the shutdown deadline needs a fresh context.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown: %w", err)
+	}
+	return nil
 }

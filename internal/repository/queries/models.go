@@ -22,6 +22,12 @@ type ChatMember struct {
 	JoinedAt pgtype.Timestamptz `db:"joined_at" json:"joined_at"`
 }
 
+type DirectChat struct {
+	ChatID   int64 `db:"chat_id" json:"chat_id"`
+	UserLow  int64 `db:"user_low" json:"user_low"`
+	UserHigh int64 `db:"user_high" json:"user_high"`
+}
+
 type Message struct {
 	ID        int64              `db:"id" json:"id"`
 	ChatID    int64              `db:"chat_id" json:"chat_id"`
