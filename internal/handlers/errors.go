@@ -27,11 +27,11 @@ func statusForKind(kind models.ErrorKind) int {
 // respondWithServiceError is the single place where errors become HTTP
 // responses. Domain errors are sent with their own message and status;
 // anything else is logged and reported as a generic 500.
-func respondWithServiceError(w http.ResponseWriter, err error) {
+func respondWithServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	var domainErr *models.Error
 	if errors.As(err, &domainErr) {
 		respondWithError(w, statusForKind(domainErr.Kind), domainErr.Message)
 		return
 	}
-	respondWithInternalError(w, err)
+	respondWithInternalError(w, r, err)
 }

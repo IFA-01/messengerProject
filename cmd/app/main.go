@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -11,13 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/cors"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/IFA-01/messenger/internal/config"
 	"github.com/IFA-01/messenger/internal/handlers"
-	"github.com/IFA-01/messenger/internal/middleware"
 	"github.com/IFA-01/messenger/internal/service"
 	"github.com/IFA-01/messenger/internal/store"
 )
@@ -28,16 +25,21 @@ const (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	// Structured JSON logs on stdout, one object per line.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
-	if err := run(ctx); err != nil {
-		log.Fatal(err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx)
+	stop()
+
+	if err != nil {
+		slog.Error("server stopped", slog.Any("error", err))
+		os.Exit(1)
 	}
 }
 
 // run starts the server and blocks until it fails or ctx is cancelled, then
-// shuts down gracefully. Errors are returned instead of calling log.Fatal so
+// shuts down gracefully. Errors are returned instead of exiting here, so
 // that deferred cleanup always runs.
 func run(ctx context.Context) error {
 	cfg, err := config.Load()
@@ -67,39 +69,9 @@ func run(ctx context.Context) error {
 		service.NewMessageService(st),
 	)
 
-	r := chi.NewRouter()
-
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins: []string{"https://*"},
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"*"},
-		ExposedHeaders: []string{"Link"},
-	}))
-
-	r.Get("/ping", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("pong"))
-	})
-
-	//routes
-	r.Route("/v1", func(r chi.Router) {
-		r.Post("/users", h.CreateUser)
-		r.Post("/login", h.Login)
-
-		r.Group(func(r chi.Router) {
-			r.Use(middleware.AuthMiddleWare(cfg.JWTSecret))
-
-			r.Get("/users/me", h.GetMe)
-			r.Post("/chats", h.CreateChat)
-			r.Get("/chats", h.ListChats)
-
-			r.Post("/messages", h.CreateMessage)
-			r.Get("/messages/{chatID}", h.ListMessages)
-		})
-	})
-
 	srv := &http.Server{
 		Addr:              ":" + cfg.ServerPort,
-		Handler:           r,
+		Handler:           newRouter(h, dbpool, cfg.JWTSecret, cfg.CORSAllowedOrigins),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -111,7 +83,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	log.Printf("server listening on %s", srv.Addr)
+	slog.Info("server listening", slog.String("addr", srv.Addr))
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -124,7 +96,7 @@ func run(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
-	log.Println("shutting down")
+	slog.Info("shutting down")
 
 	// ctx is already cancelled here, so the shutdown deadline needs a fresh context.
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)

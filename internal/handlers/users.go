@@ -24,7 +24,7 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		Password: params.Password,
 	})
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	respondWithJSON(w, http.StatusCreated, user)
@@ -38,7 +38,7 @@ func (h *Handler) GetMe(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.users.GetByID(r.Context(), userID)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	respondWithJSON(w, http.StatusOK, user)

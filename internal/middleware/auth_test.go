@@ -10,7 +10,7 @@ import (
 
 const testSecret = "test-secret"
 
-func TestAuthMiddlewareRejectsBadRequests(t *testing.T) {
+func TestRequireAuthRejectsBadRequests(t *testing.T) {
 	tests := []struct {
 		name   string
 		header string
@@ -34,7 +34,7 @@ func TestAuthMiddlewareRejectsBadRequests(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 
-			AuthMiddleWare(testSecret)(next).ServeHTTP(rec, req)
+			RequireAuth(testSecret)(next).ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusUnauthorized {
 				t.Errorf("got status %d, want %d", rec.Code, http.StatusUnauthorized)
@@ -46,7 +46,7 @@ func TestAuthMiddlewareRejectsBadRequests(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewarePassesUserID(t *testing.T) {
+func TestRequireAuthPassesUserID(t *testing.T) {
 	token, err := auth.GenerateToken(7, testSecret)
 	if err != nil {
 		t.Fatalf("GenerateToken returned error: %v", err)
@@ -62,7 +62,7 @@ func TestAuthMiddlewarePassesUserID(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 
-	AuthMiddleWare(testSecret)(next).ServeHTTP(rec, req)
+	RequireAuth(testSecret)(next).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got status %d, want %d", rec.Code, http.StatusOK)

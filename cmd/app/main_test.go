@@ -37,7 +37,7 @@ func freePort(t *testing.T) string {
 func waitUntilServing(t *testing.T, port string) {
 	t.Helper()
 	for range 50 {
-		resp, err := http.Get("http://127.0.0.1:" + port + "/ping")
+		resp, err := http.Get("http://127.0.0.1:" + port + "/healthz")
 		if err == nil {
 			resp.Body.Close()
 			return

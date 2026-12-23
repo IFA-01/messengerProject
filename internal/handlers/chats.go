@@ -23,7 +23,7 @@ func (h *Handler) CreateChat(w http.ResponseWriter, r *http.Request) {
 
 	chat, created, err := h.chats.OpenDirectChat(r.Context(), userID, params.Username, params.Name)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	status := http.StatusOK
@@ -41,7 +41,7 @@ func (h *Handler) ListChats(w http.ResponseWriter, r *http.Request) {
 
 	chats, err := h.chats.ListForUser(r.Context(), userID)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	respondWithJSON(w, http.StatusOK, map[string][]models.Chat{"chats": chats})

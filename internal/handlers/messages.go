@@ -24,7 +24,7 @@ func (h *Handler) CreateMessage(w http.ResponseWriter, r *http.Request) {
 
 	message, err := h.messages.Send(r.Context(), userID, params.ChatID, params.Content)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	respondWithJSON(w, http.StatusCreated, message)
@@ -43,7 +43,7 @@ func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 
 	messages, err := h.messages.List(r.Context(), userID, chatID)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 	respondWithJSON(w, http.StatusOK, map[string][]models.Message{"messages": messages})

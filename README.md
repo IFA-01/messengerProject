@@ -38,12 +38,12 @@ The backend is a Go REST API backed by PostgreSQL; the frontend is a React + Typ
 │   ├── auth/             # password hashing and JWT helpers
 │   ├── config/           # environment configuration
 │   ├── handlers/         # HTTP layer: decode requests, encode responses
-│   ├── middleware/       # JWT auth middleware
+│   ├── middleware/       # JWT auth, request logging, panic recovery, body limit
 │   ├── models/           # domain types and errors shared by all layers
 │   ├── service/          # business rules, behind small store interfaces
 │   ├── store/            # PostgreSQL data access, transactions, error mapping
 │   ├── repository/queries/  # sqlc-generated database code
-│   └── testdb/           # helpers for integration tests
+│   └── testdb/, testlog/ # helpers for tests
 ├── sql/
 │   ├── migrations/       # goose migrations
 │   └── queries/          # SQL queries compiled by sqlc
@@ -71,6 +71,14 @@ handlers  ->  service  ->  store  ->  PostgreSQL
 
 Expected failures are `models.Error` values with a kind (invalid, unauthorized, forbidden, not found, conflict). One function in `handlers` maps the kind to a status code; any other error is logged and returned as a generic `500`.
 
+### Operations
+
+- **Logs** are structured JSON on stdout (`log/slog`): one line per request with method, path, status, size, duration and a request ID. The same ID is returned in the `X-Request-Id` response header and attached to internal errors, so a failed request can be traced. Query strings and headers are never logged.
+- **Panics** in a handler are recovered, logged with a stack trace and answered with a `500`.
+- **Request bodies** are limited to 1 MiB; larger ones get `413`.
+- **Timeouts** are set on the HTTP server, and shutdown on `SIGINT`/`SIGTERM` lets in-flight requests finish.
+- **Probes**: `/healthz` reports that the process is up, `/readyz` also checks the database.
+
 ## Getting started
 
 ### Prerequisites
@@ -87,7 +95,14 @@ Expected failures are `models.Error` values with a kind (invalid, unauthorized, 
 cp .env.example .env
 ```
 
-Set `DATABASE_URL` to your PostgreSQL database and `JWT_SECRET` to a long random string.
+| Variable | Required | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | yes | PostgreSQL connection string |
+| `JWT_SECRET` | yes | Token signing key, at least 32 characters |
+| `SERVER_PORT` | no | Port to listen on, `8080` by default |
+| `CORS_ALLOWED_ORIGINS` | no | Comma-separated frontend origins allowed to call the API from a browser, `http://localhost:5173` by default |
+
+The server refuses to start if a required variable is missing.
 
 ### 2. Run migrations
 
@@ -128,8 +143,10 @@ All routes except registration and login require an `Authorization: Bearer <toke
 | `POST` | `/v1/chats` | `{ username, name }` | Create a chat, or return the existing one with that user |
 | `POST` | `/v1/messages` | `{ chat_id, content }` | Send a message |
 | `GET` | `/v1/messages/{chatID}` | | Returns `{ messages }` for a chat you belong to |
+| `GET` | `/healthz` | | Liveness probe, no authentication |
+| `GET` | `/readyz` | | Readiness probe: `503` while the database is unreachable |
 
-Handler errors are returned as `{ "error": "message" }`; authentication failures return a plain-text `401`.
+Errors are returned as `{ "error": "message" }`, including unknown routes; a missing or invalid token gets a plain-text `401` from the auth middleware.
 
 ## Testing
 
@@ -139,7 +156,7 @@ Backend:
 go test ./cmd/... ./internal/...
 ```
 
-The unit tests need no database. They cover the business rules in `internal/service` against an in-memory store, plus configuration, password hashing, JWT generation and validation, the auth middleware, and how handlers decode requests and map errors to responses.
+The unit tests need no database. They cover the business rules in `internal/service` against an in-memory store, plus configuration, password hashing, JWT generation and validation, the middleware, the router (authentication, CORS, body limit, panic recovery), and how handlers decode requests and map errors to responses.
 
 Integration tests run against a real PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set. Point it at a separate database with the migrations applied, never at your development database:
 

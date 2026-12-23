@@ -1,0 +1,14 @@
+package middleware
+
+import "net/http"
+
+// LimitBody caps the size of request bodies. Reading past the limit fails
+// with *http.MaxBytesError, which the handlers report as 413.
+func LimitBody(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			next.ServeHTTP(w, r)
+		})
+	}
+}

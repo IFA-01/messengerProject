@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/IFA-01/messenger/internal/middleware"
@@ -20,14 +21,21 @@ func New(users *service.UserService, chats *service.ChatService, messages *servi
 	return &Handler{users: users, chats: chats, messages: messages}
 }
 
-// decodeBody reads the JSON request body into dst. On failure it writes a
-// 400 response and returns false.
+// decodeBody reads the JSON request body into dst. On failure it writes the
+// error response and returns false: 413 when the body exceeds the limit set
+// by the LimitBody middleware, 400 otherwise.
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		respondWithError(w, http.StatusBadRequest, "invalid request body")
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil {
+		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		respondWithError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return false
 	}
-	return true
+	respondWithError(w, http.StatusBadRequest, "invalid request body")
+	return false
 }
 
 // authenticatedUserID returns the ID stored by the auth middleware. If it is

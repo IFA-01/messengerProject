@@ -21,7 +21,9 @@ func UserIDFromContext(ctx context.Context) (int64, bool) {
 	return userID, ok
 }
 
-func AuthMiddleWare(jwtSecret string) func(http.Handler) http.Handler {
+// RequireAuth rejects requests without a valid "Authorization: Bearer <token>"
+// header and stores the token's user ID in the request context.
+func RequireAuth(jwtSecret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")

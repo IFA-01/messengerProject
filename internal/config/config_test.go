@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -60,6 +61,35 @@ func TestLoad(t *testing.T) {
 			}
 			if cfg.ServerPort != "8080" {
 				t.Errorf("got SERVER_PORT %q, want 8080", cfg.ServerPort)
+			}
+		})
+	}
+}
+
+func TestLoadCORSAllowedOrigins(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  []string
+	}{
+		{"default is the Vite dev server", "", []string{"http://localhost:5173"}},
+		{"only separators falls back to the default", " , ", []string{"http://localhost:5173"}},
+		{"single origin", "https://chat.example.com", []string{"https://chat.example.com"}},
+		{"list with spaces and empty items", " https://a.example.com , ,https://b.example.com,", []string{"https://a.example.com", "https://b.example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "testdb")
+			t.Setenv("JWT_SECRET", validSecret)
+			t.Setenv("CORS_ALLOWED_ORIGINS", tt.value)
+
+			cfg, err := Load()
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(cfg.CORSAllowedOrigins, tt.want) {
+				t.Errorf("got origins %q, want %q", cfg.CORSAllowedOrigins, tt.want)
 			}
 		})
 	}

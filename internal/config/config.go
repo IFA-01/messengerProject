@@ -5,14 +5,22 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
+
+// defaultCORSOrigin is the Vite dev server, so local development works
+// without extra configuration.
+const defaultCORSOrigin = "http://localhost:5173"
 
 type Config struct {
 	ServerPort  string
 	DatabaseURL string
 	JWTSecret   string
+	// CORSAllowedOrigins lists the frontend origins that may call the API
+	// from a browser.
+	CORSAllowedOrigins []string
 }
 
 var (
@@ -25,9 +33,14 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("load .env: %w", err)
 	}
 	cfg := &Config{
-		ServerPort:  getEnv("SERVER_PORT", "8080"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
-		JWTSecret:   os.Getenv("JWT_SECRET"),
+		ServerPort:         getEnv("SERVER_PORT", "8080"),
+		DatabaseURL:        os.Getenv("DATABASE_URL"),
+		JWTSecret:          os.Getenv("JWT_SECRET"),
+		CORSAllowedOrigins: splitList(getEnv("CORS_ALLOWED_ORIGINS", defaultCORSOrigin)),
+	}
+	if len(cfg.CORSAllowedOrigins) == 0 {
+		// An empty list would make the CORS middleware allow every origin.
+		cfg.CORSAllowedOrigins = []string{defaultCORSOrigin}
 	}
 	if cfg.DatabaseURL == "" {
 		return nil, ErrMissingDatabaseURL
@@ -43,4 +56,15 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// splitList parses a comma-separated value, ignoring spaces and empty items.
+func splitList(value string) []string {
+	var items []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }

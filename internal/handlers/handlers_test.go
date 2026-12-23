@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/IFA-01/messenger/internal/middleware"
 	"github.com/IFA-01/messenger/internal/models"
 	"github.com/IFA-01/messenger/internal/service"
+	"github.com/IFA-01/messenger/internal/testlog"
 )
 
 // The unit tests here cover what the HTTP layer itself decides: decoding,
@@ -83,7 +85,7 @@ func TestRespondWithServiceErrorMapsDomainErrors(t *testing.T) {
 		t.Run(tt.err.Error(), func(t *testing.T) {
 			rec := httptest.NewRecorder()
 
-			respondWithServiceError(rec, tt.err)
+			respondWithServiceError(rec, httptest.NewRequest(http.MethodGet, "/", nil), tt.err)
 
 			if rec.Code != tt.wantStatus {
 				t.Errorf("got status %d, want %d", rec.Code, tt.wantStatus)
@@ -98,9 +100,11 @@ func TestRespondWithServiceErrorMapsDomainErrors(t *testing.T) {
 }
 
 func TestRespondWithServiceErrorHidesInternalErrors(t *testing.T) {
+	logs := testlog.Capture(t)
 	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/chats", nil)
 
-	respondWithServiceError(rec, errors.New(`pq: relation "users" does not exist`))
+	respondWithServiceError(rec, req, errors.New(`relation "users" does not exist`))
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("got status %d, want %d", rec.Code, http.StatusInternalServerError)
@@ -110,6 +114,12 @@ func TestRespondWithServiceErrorHidesInternalErrors(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "users") {
 		t.Errorf("response leaks the internal error: %s", rec.Body.String())
+	}
+	// The detail hidden from the client must still reach the log.
+	for _, want := range []string{`"level":"ERROR"`, `relation \"users\" does not exist`, `"path":"/v1/chats"`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q does not contain %s", logs.String(), want)
+		}
 	}
 }
 
@@ -183,6 +193,57 @@ func TestListMessagesRejectsInvalidChatID(t *testing.T) {
 	}
 	if msg := decodeError(t, rec); msg != "invalid chat id" {
 		t.Errorf("got error %q", msg)
+	}
+}
+
+func TestHandlersRejectOversizedBodies(t *testing.T) {
+	h := New(nil, nil, nil)
+	const limit = 64
+	body := `{"username": "` + strings.Repeat("a", limit) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	// The LimitBody middleware does this for real requests.
+	req.Body = http.MaxBytesReader(rec, req.Body, limit)
+
+	h.CreateUser(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("got status %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+	if msg := decodeError(t, rec); msg != "request body too large" {
+		t.Errorf("got error %q", msg)
+	}
+}
+
+type fakePinger struct{ err error }
+
+func (p fakePinger) Ping(context.Context) error { return p.err }
+
+func TestHealthProbes(t *testing.T) {
+	testlog.Capture(t) // keep the expected readiness warning out of the test output
+	tests := []struct {
+		name       string
+		handler    http.HandlerFunc
+		wantStatus int
+		wantBody   string
+	}{
+		{"healthz", Healthz, http.StatusOK, `{"status":"ok"}`},
+		{"readyz with the database up", Readyz(fakePinger{}), http.StatusOK, `{"status":"ok"}`},
+		{"readyz with the database down", Readyz(fakePinger{err: errors.New("connection refused")}), http.StatusServiceUnavailable, `{"status":"unavailable"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+
+			tt.handler(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("got status %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if body := strings.TrimSpace(rec.Body.String()); body != tt.wantBody {
+				t.Errorf("got body %s, want %s", body, tt.wantBody)
+			}
+		})
 	}
 }
 

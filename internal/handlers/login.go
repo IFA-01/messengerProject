@@ -17,7 +17,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 
 	user, token, err := h.users.Login(r.Context(), params.Email, params.Password)
 	if err != nil {
-		respondWithServiceError(w, err)
+		respondWithServiceError(w, r, err)
 		return
 	}
 
