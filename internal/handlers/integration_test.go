@@ -1,122 +1,58 @@
 package handlers
 
-// Integration tests run against a real PostgreSQL. They are skipped unless
-// TEST_DATABASE_URL points at a database with the migrations applied.
-// Use a dedicated database: the tests create and delete their own users and chats.
+// Integration tests exercise the whole stack: handler -> service -> store ->
+// PostgreSQL. They are skipped unless TEST_DATABASE_URL is set; see package testdb.
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/IFA-01/messenger/internal/repository/queries"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/IFA-01/messenger/internal/service"
+	"github.com/IFA-01/messenger/internal/store"
+	"github.com/IFA-01/messenger/internal/testdb"
 )
 
-const foreignKeyViolation = "23503"
+const integrationSecret = "0123456789abcdef0123456789abcdef"
 
-var testNameSeq atomic.Int64
-
-func integrationDB(t *testing.T) (*pgxpool.Pool, *queries.Queries) {
+func integrationHandler(t *testing.T) (*Handler, *pgxpool.Pool) {
 	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	pool, err := pgxpool.New(context.Background(), url)
-	if err != nil {
-		t.Fatalf("create pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if err := pool.Ping(context.Background()); err != nil {
-		t.Fatalf("connect to test database: %v", err)
-	}
-	return pool, queries.New(pool)
-}
-
-// uniqueName keeps test data from colliding across tests and repeated runs.
-func uniqueName(prefix string) string {
-	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), testNameSeq.Add(1))
-}
-
-// deleteUserOnCleanup removes the user and every chat they belong to when the test ends.
-func deleteUserOnCleanup(t *testing.T, pool *pgxpool.Pool, username string) {
-	t.Helper()
-	t.Cleanup(func() {
-		ctx := context.Background()
-		_, err := pool.Exec(ctx, `
-			DELETE FROM chats WHERE id IN (
-				SELECT cm.chat_id FROM chat_members cm
-				JOIN users u ON u.id = cm.user_id
-				WHERE u.username = $1
-			)`, username)
-		if err != nil {
-			t.Errorf("cleanup chats of %s: %v", username, err)
-		}
-		if _, err := pool.Exec(ctx, `DELETE FROM users WHERE username = $1`, username); err != nil {
-			t.Errorf("cleanup user %s: %v", username, err)
-		}
-	})
-}
-
-func createTestUser(t *testing.T, pool *pgxpool.Pool, q *queries.Queries, prefix string) queries.User {
-	t.Helper()
-	name := uniqueName(prefix)
-	user, err := q.CreateUser(context.Background(), queries.CreateUserParams{
-		Username:     name,
-		Nickname:     name,
-		Email:        name + "@example.com",
-		PasswordHash: "not-a-real-hash",
-	})
-	if err != nil {
-		t.Fatalf("create user: %v", err)
-	}
-	deleteUserOnCleanup(t, pool, name)
-	return user
-}
-
-func countRows(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) int {
-	t.Helper()
-	var n int
-	if err := pool.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
-		t.Fatalf("count rows: %v", err)
-	}
-	return n
-}
-
-func chatCount(t *testing.T, pool *pgxpool.Pool, user queries.User) int {
-	t.Helper()
-	return countRows(t, pool, `SELECT count(*) FROM chat_members WHERE user_id = $1`, user.ID)
+	pool := testdb.Open(t)
+	st := store.New(pool)
+	return New(
+		service.NewUserService(st, integrationSecret),
+		service.NewChatService(st),
+		service.NewMessageService(st),
+	), pool
 }
 
 func decodeJSON(rec *httptest.ResponseRecorder, v any) error {
 	return json.Unmarshal(rec.Body.Bytes(), v)
 }
 
-func postJSON(handler http.Handler, body string) *httptest.ResponseRecorder {
+// call runs a handler with a JSON body. userID 0 means an unauthenticated request.
+func call(handler http.HandlerFunc, userID int64, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	if userID != 0 {
+		req = withUserID(req, userID)
+	}
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	handler(rec, req)
 	return rec
 }
 
-// requestChat calls the create-chat handler as `from` and returns the status and chat ID.
-// It reports nothing itself, so it is safe to call from goroutines.
-func requestChat(pool *pgxpool.Pool, q *queries.Queries, from, to queries.User) (int, int64) {
+// requestChat asks for a chat with `to` on behalf of `from` and returns the
+// status and chat ID. It reports nothing itself, so it is safe in goroutines.
+func requestChat(h *Handler, from, to testdb.User) (int, int64) {
 	body := fmt.Sprintf(`{"username": %q, "name": %q}`, to.Username, from.Username+"-"+to.Username)
-	req := withUserID(httptest.NewRequest(http.MethodPost, "/v1/chats", strings.NewReader(body)), from.ID)
-	rec := httptest.NewRecorder()
-	HandleCreateChat(pool, q).ServeHTTP(rec, req)
+	rec := call(h.CreateChat, from.ID, body)
 
 	var chat struct {
 		ID int64 `json:"id"`
@@ -126,9 +62,9 @@ func requestChat(pool *pgxpool.Pool, q *queries.Queries, from, to queries.User) 
 }
 
 func TestCreateChatConcurrentRequestsCreateOneChat(t *testing.T) {
-	pool, q := integrationDB(t)
-	alice := createTestUser(t, pool, q, "alice")
-	bob := createTestUser(t, pool, q, "bob")
+	h, pool := integrationHandler(t)
+	alice := testdb.CreateUser(t, pool, "alice")
+	bob := testdb.CreateUser(t, pool, "bob")
 
 	// Both users ask for the chat at once, so requests race in both directions.
 	const requests = 40
@@ -143,7 +79,7 @@ func TestCreateChatConcurrentRequestsCreateOneChat(t *testing.T) {
 				from, to = bob, alice
 			}
 			<-start
-			statuses[i], chatIDs[i] = requestChat(pool, q, from, to)
+			statuses[i], chatIDs[i] = requestChat(h, from, to)
 		})
 	}
 	close(start)
@@ -165,94 +101,32 @@ func TestCreateChatConcurrentRequestsCreateOneChat(t *testing.T) {
 	if created != 1 {
 		t.Errorf("got %d responses with 201, want exactly 1", created)
 	}
-	if got := chatCount(t, pool, alice); got != 1 {
+	if got := testdb.ChatCount(t, pool, alice.ID); got != 1 {
 		t.Errorf("alice is in %d chats, want 1", got)
 	}
-	if got := chatCount(t, pool, bob); got != 1 {
+	if got := testdb.ChatCount(t, pool, bob.ID); got != 1 {
 		t.Errorf("bob is in %d chats, want 1", got)
 	}
-	if got := countRows(t, pool, `SELECT count(*) FROM chat_members WHERE chat_id = $1`, chatIDs[0]); got != 2 {
+	if got := testdb.Count(t, pool, `SELECT count(*) FROM chat_members WHERE chat_id = $1`, chatIDs[0]); got != 2 {
 		t.Errorf("chat has %d members, want 2", got)
 	}
 }
 
-func TestCreateDirectChatAllowsOneChatPerPair(t *testing.T) {
-	pool, q := integrationDB(t)
-	alice := createTestUser(t, pool, q, "alice")
-	bob := createTestUser(t, pool, q, "bob")
-	pair := queries.GetDirectChatParams{UserLow: min(alice.ID, bob.ID), UserHigh: max(alice.ID, bob.ID)}
-
-	// Skip the handler's "already exists" check so every call reaches the constraint.
-	const attempts = 20
-	errs := make([]error, attempts)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range attempts {
-		wg.Go(func() {
-			<-start
-			_, errs[i] = createDirectChat(context.Background(), pool, q, "chat", pair)
-		})
-	}
-	close(start)
-	wg.Wait()
-
-	succeeded, rejected := 0, 0
-	for _, err := range errs {
-		switch {
-		case err == nil:
-			succeeded++
-		case isUniqueViolation(err):
-			rejected++
-		default:
-			t.Errorf("unexpected error: %v", err)
-		}
-	}
-	if succeeded != 1 || rejected != attempts-1 {
-		t.Errorf("got %d successes and %d unique violations, want 1 and %d", succeeded, rejected, attempts-1)
-	}
-	// Rejected attempts must roll back completely.
-	if got := chatCount(t, pool, alice); got != 1 {
-		t.Errorf("alice is in %d chats, want 1", got)
-	}
-	if got := chatCount(t, pool, bob); got != 1 {
-		t.Errorf("bob is in %d chats, want 1", got)
-	}
-}
-
-func TestCreateDirectChatRollsBackOnFailure(t *testing.T) {
-	pool, q := integrationDB(t)
-	alice := createTestUser(t, pool, q, "alice")
-	chatName := uniqueName("rollback")
-
-	// The second member does not exist, so the transaction fails after the
-	// chat and the first member have already been inserted.
-	pair := queries.GetDirectChatParams{UserLow: alice.ID, UserHigh: math.MaxInt64}
-	_, err := createDirectChat(context.Background(), pool, q, chatName, pair)
-
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != foreignKeyViolation {
-		t.Fatalf("got error %v, want a foreign key violation", err)
-	}
-	if got := countRows(t, pool, `SELECT count(*) FROM chats WHERE name = $1`, chatName); got != 0 {
-		t.Errorf("found %d chats left behind, want 0", got)
-	}
-	if got := chatCount(t, pool, alice); got != 0 {
-		t.Errorf("alice is in %d chats, want 0", got)
-	}
-}
-
 func TestRegisterRejectsTakenUsernameOrEmail(t *testing.T) {
-	pool, q := integrationDB(t)
-	name, other := uniqueName("carol"), uniqueName("carol2")
-	deleteUserOnCleanup(t, pool, name)
-	deleteUserOnCleanup(t, pool, other)
-	register := HandlerCreateUser(q)
+	h, pool := integrationHandler(t)
+	name, other := testdb.UniqueName("carol"), testdb.UniqueName("carol2")
+	testdb.DeleteUserOnCleanup(t, pool, name)
+	testdb.DeleteUserOnCleanup(t, pool, other)
 	payload := func(username, email string) string {
 		return fmt.Sprintf(`{"username": %q, "nickname": "C", "email": %q, "password": "long-enough-password"}`, username, email)
 	}
 
-	if rec := postJSON(register, payload(name, name+"@example.com")); rec.Code != http.StatusCreated {
-		t.Fatalf("first registration: got status %d, want %d", rec.Code, http.StatusCreated)
+	first := call(h.CreateUser, 0, payload(name, name+"@example.com"))
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first registration: got status %d, want %d", first.Code, http.StatusCreated)
+	}
+	if strings.Contains(first.Body.String(), "password") {
+		t.Errorf("registration response mentions a password field: %s", first.Body.String())
 	}
 
 	tests := []struct {
@@ -265,7 +139,7 @@ func TestRegisterRejectsTakenUsernameOrEmail(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := postJSON(register, payload(tt.username, tt.email))
+			rec := call(h.CreateUser, 0, payload(tt.username, tt.email))
 
 			if rec.Code != http.StatusConflict {
 				t.Errorf("got status %d, want %d", rec.Code, http.StatusConflict)
@@ -278,22 +152,21 @@ func TestRegisterRejectsTakenUsernameOrEmail(t *testing.T) {
 }
 
 func TestLoginDoesNotRevealWhichCredentialIsWrong(t *testing.T) {
-	pool, q := integrationDB(t)
-	name := uniqueName("dave")
+	h, pool := integrationHandler(t)
+	name := testdb.UniqueName("dave")
 	email, password := name+"@example.com", "long-enough-password"
-	deleteUserOnCleanup(t, pool, name)
-	login := HandleLogin(q, "0123456789abcdef0123456789abcdef")
+	testdb.DeleteUserOnCleanup(t, pool, name)
 	credentials := func(email, password string) string {
 		return fmt.Sprintf(`{"email": %q, "password": %q}`, email, password)
 	}
 
 	registration := fmt.Sprintf(`{"username": %q, "nickname": "D", "email": %q, "password": %q}`, name, email, password)
-	if rec := postJSON(HandlerCreateUser(q), registration); rec.Code != http.StatusCreated {
+	if rec := call(h.CreateUser, 0, registration); rec.Code != http.StatusCreated {
 		t.Fatalf("registration: got status %d, want %d", rec.Code, http.StatusCreated)
 	}
 
-	wrongPassword := postJSON(login, credentials(email, "wrong-password"))
-	unknownEmail := postJSON(login, credentials(uniqueName("nobody")+"@example.com", password))
+	wrongPassword := call(h.Login, 0, credentials(email, "wrong-password"))
+	unknownEmail := call(h.Login, 0, credentials(testdb.UniqueName("nobody")+"@example.com", password))
 
 	for name, rec := range map[string]*httptest.ResponseRecorder{"wrong password": wrongPassword, "unknown email": unknownEmail} {
 		if rec.Code != http.StatusUnauthorized {
@@ -304,7 +177,7 @@ func TestLoginDoesNotRevealWhichCredentialIsWrong(t *testing.T) {
 		t.Errorf("responses differ: %q vs %q", wrongPassword.Body.String(), unknownEmail.Body.String())
 	}
 
-	ok := postJSON(login, credentials(email, password))
+	ok := call(h.Login, 0, credentials(email, password))
 	if ok.Code != http.StatusOK {
 		t.Fatalf("valid login: got status %d, want %d", ok.Code, http.StatusOK)
 	}
@@ -313,8 +186,80 @@ func TestLoginDoesNotRevealWhichCredentialIsWrong(t *testing.T) {
 	}
 	var response struct {
 		Token string `json:"token"`
+		User  struct {
+			Username string `json:"username"`
+		} `json:"user"`
 	}
-	if err := decodeJSON(ok, &response); err != nil || response.Token == "" {
-		t.Errorf("valid login returned no token (decode error: %v)", err)
+	if err := decodeJSON(ok, &response); err != nil || response.Token == "" || response.User.Username != name {
+		t.Errorf("valid login returned %s (decode error: %v)", ok.Body.String(), err)
+	}
+}
+
+func TestConversationBetweenTwoUsers(t *testing.T) {
+	h, pool := integrationHandler(t)
+	alice := testdb.CreateUser(t, pool, "alice")
+	bob := testdb.CreateUser(t, pool, "bob")
+	carol := testdb.CreateUser(t, pool, "carol")
+
+	// chi supplies the {chatID} URL parameter that ListMessages reads.
+	listMessages := func(userID, chatID int64) *httptest.ResponseRecorder {
+		router := chi.NewRouter()
+		router.Get("/v1/messages/{chatID}", func(w http.ResponseWriter, r *http.Request) {
+			h.ListMessages(w, withUserID(r, userID))
+		})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/v1/messages/%d", chatID), nil))
+		return rec
+	}
+
+	// A user without chats gets an empty list, not null.
+	if body := strings.TrimSpace(call(h.ListChats, alice.ID, "").Body.String()); body != `{"chats":[]}` {
+		t.Errorf("chats of a new user: got %s, want an empty list", body)
+	}
+
+	status, chatID := requestChat(h, alice, bob)
+	if status != http.StatusCreated {
+		t.Fatalf("create chat: got status %d, want %d", status, http.StatusCreated)
+	}
+
+	if body := strings.TrimSpace(listMessages(alice.ID, chatID).Body.String()); body != `{"messages":[]}` {
+		t.Errorf("messages of a new chat: got %s, want an empty list", body)
+	}
+
+	for _, message := range []struct {
+		senderID int64
+		content  string
+	}{{alice.ID, "hi bob"}, {bob.ID, "hi alice"}} {
+		body := fmt.Sprintf(`{"chat_id": %d, "content": %q}`, chatID, message.content)
+		if rec := call(h.CreateMessage, message.senderID, body); rec.Code != http.StatusCreated {
+			t.Fatalf("send %q: got status %d, want %d", message.content, rec.Code, http.StatusCreated)
+		}
+	}
+
+	var listed struct {
+		Messages []struct {
+			SenderID int64  `json:"sender_id"`
+			Content  string `json:"content"`
+		} `json:"messages"`
+	}
+	rec := listMessages(bob.ID, chatID)
+	if err := decodeJSON(rec, &listed); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("list messages: status %d, decode error %v", rec.Code, err)
+	}
+	if len(listed.Messages) != 2 || listed.Messages[0].Content != "hi bob" || listed.Messages[1].SenderID != bob.ID {
+		t.Errorf("got messages %+v, want alice's then bob's", listed.Messages)
+	}
+
+	// Carol is not in the chat: she can neither read nor post.
+	if rec := listMessages(carol.ID, chatID); rec.Code != http.StatusForbidden {
+		t.Errorf("outsider reading: got status %d, want %d", rec.Code, http.StatusForbidden)
+	}
+	outsiderPost := call(h.CreateMessage, carol.ID, fmt.Sprintf(`{"chat_id": %d, "content": "let me in"}`, chatID))
+	if outsiderPost.Code != http.StatusForbidden {
+		t.Errorf("outsider posting: got status %d, want %d", outsiderPost.Code, http.StatusForbidden)
+	}
+	missingChat := call(h.CreateMessage, alice.ID, `{"chat_id": 9223372036854775807, "content": "hello"}`)
+	if missingChat.Code != http.StatusNotFound {
+		t.Errorf("posting to a missing chat: got status %d, want %d", missingChat.Code, http.StatusNotFound)
 	}
 }

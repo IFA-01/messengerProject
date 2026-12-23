@@ -1,11 +1,11 @@
+// Package models holds the domain types and errors shared by the service,
+// store and HTTP layers. It depends on nothing else in the project.
 package models
 
-import (
-	"time"
+import "time"
 
-	"github.com/IFA-01/messenger/internal/repository/queries"
-)
-
+// User is the public view of an account. It deliberately has no password
+// hash, so a hash can never end up in an API response.
 type User struct {
 	ID        int64     `json:"id"`
 	Username  string    `json:"username"`
@@ -16,14 +16,26 @@ type User struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func DatabaseUserToUser(dbUser queries.User) User {
-	return User{
-		ID:        dbUser.ID,
-		CreatedAt: dbUser.CreatedAt.Time,
-		UpdatedAt: dbUser.UpdatedAt.Time,
-		Username:  dbUser.Username,
-		Nickname:  dbUser.Nickname,
-		Email:     dbUser.Email,
-		LastSeen:  dbUser.LastSeen.Time,
-	}
+// NewUser is what the store needs to create an account.
+type NewUser struct {
+	Username     string
+	Nickname     string
+	Email        string
+	PasswordHash string
+}
+
+type Chat struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	IsGroup   bool      `json:"is_group"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type Message struct {
+	ID        int64     `json:"id"`
+	ChatID    int64     `json:"chat_id"`
+	SenderID  int64     `json:"sender_id"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
 }

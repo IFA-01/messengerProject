@@ -2,25 +2,34 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/IFA-01/messenger/internal/repository/queries"
 )
 
-func TestUserJSONHasNoPasswordHash(t *testing.T) {
-	user := DatabaseUserToUser(queries.User{
-		ID:           1,
-		Username:     "ifa",
-		Email:        "ifa@example.com",
-		PasswordHash: "$2a$10$secret",
-	})
-	data, err := json.Marshal(user)
+func TestUserJSONHasNoPasswordField(t *testing.T) {
+	data, err := json.Marshal(User{ID: 1, Username: "ifa", Email: "ifa@example.com"})
 	if err != nil {
 		t.Fatalf("marshal user: %v", err)
 	}
-	body := string(data)
-	if strings.Contains(body, "password") || strings.Contains(body, "$2a$") {
-		t.Errorf("user JSON leaks the password hash: %s", body)
+	if body := string(data); strings.Contains(body, "password") {
+		t.Errorf("user JSON has a password field: %s", body)
+	}
+}
+
+func TestErrorsAreMatchedThroughWrapping(t *testing.T) {
+	wrapped := fmt.Errorf("open chat: %w", ErrUserNotFound)
+
+	if !errors.Is(wrapped, ErrUserNotFound) {
+		t.Error("errors.Is did not find ErrUserNotFound in a wrapped error")
+	}
+	if errors.Is(wrapped, ErrChatNotFound) {
+		t.Error("ErrUserNotFound matched ErrChatNotFound, although both are not-found errors")
+	}
+
+	var domainErr *Error
+	if !errors.As(wrapped, &domainErr) || domainErr.Kind != KindNotFound {
+		t.Errorf("errors.As got %+v, want an Error of kind not found", domainErr)
 	}
 }

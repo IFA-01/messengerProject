@@ -2,19 +2,23 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/IFA-01/messenger/internal/middleware"
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/IFA-01/messenger/internal/middleware"
+	"github.com/IFA-01/messenger/internal/models"
+	"github.com/IFA-01/messenger/internal/service"
 )
 
-// These tests cover validation paths that return before any database call,
-// so the handlers can be constructed with a nil *queries.Queries.
+// The unit tests here cover what the HTTP layer itself decides: decoding,
+// authentication checks and the mapping of errors to responses. They stop
+// before any data access, so the services can be nil or have no store.
 
 func withUserID(r *http.Request, userID int64) *http.Request {
 	return r.WithContext(middleware.WithUserID(r.Context(), userID))
@@ -25,7 +29,7 @@ func decodeError(t *testing.T, rec *httptest.ResponseRecorder) string {
 	var body struct {
 		Error string `json:"error"`
 	}
-	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("response is not valid JSON: %v", err)
 	}
 	return body.Error
@@ -60,103 +64,154 @@ func TestRespondWithError(t *testing.T) {
 	}
 }
 
-func TestHandlersRejectInvalidJSON(t *testing.T) {
+func TestRespondWithServiceErrorMapsDomainErrors(t *testing.T) {
 	tests := []struct {
-		name    string
-		handler http.HandlerFunc
-		auth    bool
+		err        error
+		wantStatus int
 	}{
-		{"create user", HandlerCreateUser(nil), false},
-		{"login", HandleLogin(nil, "secret"), false},
-		{"create chat", HandleCreateChat(nil, nil), true},
-		{"create message", HandleCreateMessage(nil), true},
+		{models.ErrMissingRegistrationFields, http.StatusBadRequest},
+		{models.ErrEmptyMessage, http.StatusBadRequest},
+		{models.ErrChatWithYourself, http.StatusBadRequest},
+		{models.ErrInvalidCredentials, http.StatusUnauthorized},
+		{models.ErrNotChatMember, http.StatusForbidden},
+		{models.ErrUserNotFound, http.StatusNotFound},
+		{models.ErrChatNotFound, http.StatusNotFound},
+		{models.ErrUserExists, http.StatusConflict},
+		{fmt.Errorf("open chat: %w", models.ErrUserNotFound), http.StatusNotFound},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{not json"))
-			if tt.auth {
-				req = withUserID(req, 1)
-			}
+		t.Run(tt.err.Error(), func(t *testing.T) {
 			rec := httptest.NewRecorder()
 
-			tt.handler.ServeHTTP(rec, req)
+			respondWithServiceError(rec, tt.err)
 
-			if rec.Code != http.StatusBadRequest {
-				t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+			if rec.Code != tt.wantStatus {
+				t.Errorf("got status %d, want %d", rec.Code, tt.wantStatus)
+			}
+			var domainErr *models.Error
+			errors.As(tt.err, &domainErr)
+			if msg := decodeError(t, rec); msg != domainErr.Message {
+				t.Errorf("got error %q, want %q", msg, domainErr.Message)
 			}
 		})
 	}
 }
 
-func TestCreateMessageRequiresContent(t *testing.T) {
-	body := strings.NewReader(`{"chat_id": 1, "content": ""}`)
-	req := withUserID(httptest.NewRequest(http.MethodPost, "/v1/messages", body), 1)
+func TestRespondWithServiceErrorHidesInternalErrors(t *testing.T) {
 	rec := httptest.NewRecorder()
 
-	HandleCreateMessage(nil).ServeHTTP(rec, req)
+	respondWithServiceError(rec, errors.New(`pq: relation "users" does not exist`))
 
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("got status %d, want %d", rec.Code, http.StatusInternalServerError)
 	}
-	if msg := decodeError(t, rec); msg != "content is required" {
-		t.Errorf("got error %q", msg)
+	if msg := decodeError(t, rec); msg != "internal server error" {
+		t.Errorf("got error %q, want a generic message", msg)
+	}
+	if strings.Contains(rec.Body.String(), "users") {
+		t.Errorf("response leaks the internal error: %s", rec.Body.String())
+	}
+}
+
+func TestHandlersRejectInvalidJSON(t *testing.T) {
+	h := New(nil, nil, nil)
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"create user", h.CreateUser},
+		{"login", h.Login},
+		{"create chat", h.CreateChat},
+		{"create message", h.CreateMessage},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := withUserID(httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{not json")), 1)
+			rec := httptest.NewRecorder()
+
+			tt.handler(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if msg := decodeError(t, rec); msg != "invalid request body" {
+				t.Errorf("got error %q", msg)
+			}
+		})
+	}
+}
+
+func TestProtectedHandlersRequireUserID(t *testing.T) {
+	h := New(nil, nil, nil)
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"get me", h.GetMe},
+		{"create chat", h.CreateChat},
+		{"list chats", h.ListChats},
+		{"create message", h.CreateMessage},
+		{"list messages", h.ListMessages},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No auth middleware ran, so the context has no user ID.
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
+			rec := httptest.NewRecorder()
+
+			tt.handler(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("got status %d, want %d", rec.Code, http.StatusUnauthorized)
+			}
+		})
 	}
 }
 
 func TestListMessagesRejectsInvalidChatID(t *testing.T) {
+	h := New(nil, nil, nil)
 	r := chi.NewRouter()
 	r.Get("/v1/messages/{chatID}", func(w http.ResponseWriter, req *http.Request) {
-		HandleListMessages(nil).ServeHTTP(w, withUserID(req, 1))
+		h.ListMessages(w, withUserID(req, 1))
 	})
-
-	req := httptest.NewRequest(http.MethodGet, "/v1/messages/abc", nil)
 	rec := httptest.NewRecorder()
 
-	r.ServeHTTP(rec, req)
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/messages/abc", nil))
 
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
 	}
-}
-
-func TestHandlersRequireUserID(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/v1/chats", nil)
-	rec := httptest.NewRecorder()
-
-	HandleListChats(nil).ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("got status %d, want %d", rec.Code, http.StatusUnauthorized)
+	if msg := decodeError(t, rec); msg != "invalid chat id" {
+		t.Errorf("got error %q", msg)
 	}
 }
 
-func TestCreateUserRequiresFields(t *testing.T) {
-	body := strings.NewReader(`{"username": "", "email": "a@b.c", "password": "secret"}`)
-	req := httptest.NewRequest(http.MethodPost, "/v1/users", body)
-	rec := httptest.NewRecorder()
-
-	HandlerCreateUser(nil).ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+// The services validate input before they touch the store, so these requests
+// are rejected without one.
+func TestValidationErrorsFromServicesBecome400(t *testing.T) {
+	h := New(service.NewUserService(nil, "secret"), nil, service.NewMessageService(nil))
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		body    string
+		want    string
+	}{
+		{"registration without username", h.CreateUser, `{"username": "", "email": "a@b.c", "password": "secret"}`, "username, email and password are required"},
+		{"message without content", h.CreateMessage, `{"chat_id": 1, "content": ""}`, "content is required"},
 	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := withUserID(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tt.body)), 1)
+			rec := httptest.NewRecorder()
 
-func TestIsUniqueViolation(t *testing.T) {
-	unique := &pgconn.PgError{Code: "23505"}
-	other := &pgconn.PgError{Code: "23503"}
+			tt.handler(rec, req)
 
-	if !isUniqueViolation(unique) {
-		t.Error("expected 23505 to be a unique violation")
-	}
-	if !isUniqueViolation(fmt.Errorf("create user: %w", unique)) {
-		t.Error("expected wrapped 23505 to be a unique violation")
-	}
-	if isUniqueViolation(other) {
-		t.Error("23503 must not be a unique violation")
-	}
-	if isUniqueViolation(nil) {
-		t.Error("nil must not be a unique violation")
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if msg := decodeError(t, rec); msg != tt.want {
+				t.Errorf("got error %q, want %q", msg, tt.want)
+			}
+		})
 	}
 }

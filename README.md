@@ -33,14 +33,17 @@ The backend is a Go REST API backed by PostgreSQL; the frontend is a React + Typ
 
 ```
 .
-├── cmd/app/              # API entry point and route registration
+├── cmd/app/              # API entry point: wiring, routes, graceful shutdown
 ├── internal/
 │   ├── auth/             # password hashing and JWT helpers
 │   ├── config/           # environment configuration
-│   ├── handlers/         # HTTP handlers
+│   ├── handlers/         # HTTP layer: decode requests, encode responses
 │   ├── middleware/       # JWT auth middleware
-│   ├── models/           # API response models
-│   └── repository/queries/  # sqlc-generated database code
+│   ├── models/           # domain types and errors shared by all layers
+│   ├── service/          # business rules, behind small store interfaces
+│   ├── store/            # PostgreSQL data access, transactions, error mapping
+│   ├── repository/queries/  # sqlc-generated database code
+│   └── testdb/           # helpers for integration tests
 ├── sql/
 │   ├── migrations/       # goose migrations
 │   └── queries/          # SQL queries compiled by sqlc
@@ -53,6 +56,20 @@ The backend is a Go REST API backed by PostgreSQL; the frontend is a React + Typ
         ├── types/        # API types
         └── utils/
 ```
+
+### Backend layers
+
+A request passes through three layers, and each depends only on the one below it:
+
+```
+handlers  ->  service  ->  store  ->  PostgreSQL
+```
+
+- **handlers** decode the request, call a service and turn the result or error into an HTTP response.
+- **service** holds the rules: who may post to a chat, how a direct chat is found or created, how login hides which credential was wrong. Services depend on small interfaces, so they are unit-tested with an in-memory store.
+- **store** runs the SQL, owns transactions and converts database errors such as "no rows" or a unique violation into domain errors.
+
+Expected failures are `models.Error` values with a kind (invalid, unauthorized, forbidden, not found, conflict). One function in `handlers` maps the kind to a status code; any other error is logged and returned as a generic `500`.
 
 ## Getting started
 
@@ -122,7 +139,7 @@ Backend:
 go test ./cmd/... ./internal/...
 ```
 
-The unit tests cover configuration, password hashing, JWT generation and validation, the auth middleware, JSON response helpers, and request validation in the handlers.
+The unit tests need no database. They cover the business rules in `internal/service` against an in-memory store, plus configuration, password hashing, JWT generation and validation, the auth middleware, and how handlers decode requests and map errors to responses.
 
 Integration tests run against a real PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set. Point it at a separate database with the migrations applied, never at your development database:
 
@@ -132,7 +149,7 @@ goose -dir sql/migrations postgres "$TEST_DATABASE_URL" up
 go test ./cmd/... ./internal/...
 ```
 
-They cover what needs a database: concurrent requests creating exactly one chat per pair, rollback of a failed chat creation, duplicate registration, login failures being indistinguishable, and graceful shutdown finishing an in-flight request. Each test removes the rows it creates.
+They cover what needs a database: the store's queries and error mapping, concurrent requests creating exactly one chat per pair, rollback of a failed chat creation, duplicate registration, login failures being indistinguishable, a full conversation through the HTTP handlers, and graceful shutdown finishing an in-flight request. Each test removes the rows it creates.
 
 Frontend:
 

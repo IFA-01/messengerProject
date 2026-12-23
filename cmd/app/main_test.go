@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/IFA-01/messenger/internal/testdb"
 )
 
 const testJWTSecret = "0123456789abcdef0123456789abcdef"
@@ -21,17 +22,6 @@ func setRunEnv(t *testing.T, databaseURL, port string) {
 	t.Setenv("DATABASE_URL", databaseURL)
 	t.Setenv("JWT_SECRET", testJWTSecret)
 	t.Setenv("SERVER_PORT", port)
-}
-
-// testDatabaseURL skips the test unless TEST_DATABASE_URL points at a
-// PostgreSQL database with the migrations applied.
-func testDatabaseURL(t *testing.T) string {
-	t.Helper()
-	url := os.Getenv("TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-	return url
 }
 
 func freePort(t *testing.T) string {
@@ -75,7 +65,7 @@ func TestRunFailsWhenPortIsBusy(t *testing.T) {
 	}
 	defer occupied.Close()
 	port := strconv.Itoa(occupied.Addr().(*net.TCPAddr).Port)
-	setRunEnv(t, testDatabaseURL(t), port)
+	setRunEnv(t, testdb.URL(t), port)
 
 	done := make(chan error, 1)
 	go func() { done <- run(context.Background()) }()
@@ -92,7 +82,7 @@ func TestRunFailsWhenPortIsBusy(t *testing.T) {
 
 func TestRunFinishesInFlightRequestOnShutdown(t *testing.T) {
 	port := freePort(t)
-	setRunEnv(t, testDatabaseURL(t), port)
+	setRunEnv(t, testdb.URL(t), port)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

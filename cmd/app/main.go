@@ -18,7 +18,8 @@ import (
 	"github.com/IFA-01/messenger/internal/config"
 	"github.com/IFA-01/messenger/internal/handlers"
 	"github.com/IFA-01/messenger/internal/middleware"
-	"github.com/IFA-01/messenger/internal/repository/queries"
+	"github.com/IFA-01/messenger/internal/service"
+	"github.com/IFA-01/messenger/internal/store"
 )
 
 const (
@@ -58,7 +59,13 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("connect to DB: %w", err)
 	}
 
-	q := queries.New(dbpool)
+	// Wire the layers: HTTP handlers -> services -> PostgreSQL store.
+	st := store.New(dbpool)
+	h := handlers.New(
+		service.NewUserService(st, cfg.JWTSecret),
+		service.NewChatService(st),
+		service.NewMessageService(st),
+	)
 
 	r := chi.NewRouter()
 
@@ -75,18 +82,18 @@ func run(ctx context.Context) error {
 
 	//routes
 	r.Route("/v1", func(r chi.Router) {
-		r.Post("/users", handlers.HandlerCreateUser(q))
-		r.Post("/login", handlers.HandleLogin(q, cfg.JWTSecret))
+		r.Post("/users", h.CreateUser)
+		r.Post("/login", h.Login)
 
 		r.Group(func(r chi.Router) {
 			r.Use(middleware.AuthMiddleWare(cfg.JWTSecret))
 
-			r.Get("/users/me", handlers.HandleGetUser(q))
-			r.Post("/chats", handlers.HandleCreateChat(dbpool, q))
-			r.Get("/chats", handlers.HandleListChats(q))
+			r.Get("/users/me", h.GetMe)
+			r.Post("/chats", h.CreateChat)
+			r.Get("/chats", h.ListChats)
 
-			r.Post("/messages", handlers.HandleCreateMessage(q))
-			r.Get("/messages/{chatID}", handlers.HandleListMessages(q))
+			r.Post("/messages", h.CreateMessage)
+			r.Get("/messages/{chatID}", h.ListMessages)
 		})
 	})
 
