@@ -23,23 +23,15 @@ RETURNING *;
 SELECT * FROM messages
 WHERE chat_id = $1
 ORDER BY created_at ASC;
--- name: FindDirectChatsBetweenUsers :one
+-- name: GetDirectChat :one
 SELECT c.*
 FROM chats c
-WHERE c.is_group = false
-  AND EXISTS (
-    SELECT 1 FROM chat_members cm1
-    WHERE cm1.chat_id = c.id AND cm1.user_id = $1
-  )
-  AND EXISTS (
-    SELECT 1 FROM chat_members cm2
-    WHERE cm2.chat_id = c.id AND cm2.user_id = $2
-  )
-  AND (
-    SELECT COUNT(*) FROM chat_members cm3
-    WHERE cm3.chat_id = c.id
-  ) = 2
-LIMIT 1;
+JOIN direct_chats d ON d.chat_id = c.id
+WHERE d.user_low = $1 AND d.user_high = $2;
+
+-- name: CreateDirectChat :exec
+INSERT INTO direct_chats (chat_id, user_low, user_high)
+VALUES ($1, $2, $3);
 
 -- name: ListUsersChats :many
 SELECT c.*

@@ -56,7 +56,7 @@ func main() {
 			r.Use(middleware.AuthMiddleWare(cfg.JWTSecret))
 
 			r.Get("/users/me", handlers.HandleGetUser(q))
-			r.Post("/chats", handlers.HandleCreateChat(q))
+			r.Post("/chats", handlers.HandleCreateChat(dbpool, q))
 			r.Get("/chats", handlers.HandleListChats(q))
 
 			r.Post("/messages", handlers.HandleCreateMessage(q))

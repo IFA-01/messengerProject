@@ -68,7 +68,7 @@ func TestHandlersRejectInvalidJSON(t *testing.T) {
 	}{
 		{"create user", HandlerCreateUser(nil), false},
 		{"login", HandleLogin(nil, "secret"), false},
-		{"create chat", HandleCreateChat(nil), true},
+		{"create chat", HandleCreateChat(nil, nil), true},
 		{"create message", HandleCreateMessage(nil), true},
 	}
 

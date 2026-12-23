@@ -51,6 +51,22 @@ func (q *Queries) CreateChat(ctx context.Context, arg CreateChatParams) (Chat, e
 	return i, err
 }
 
+const createDirectChat = `-- name: CreateDirectChat :exec
+INSERT INTO direct_chats (chat_id, user_low, user_high)
+VALUES ($1, $2, $3)
+`
+
+type CreateDirectChatParams struct {
+	ChatID   int64 `db:"chat_id" json:"chat_id"`
+	UserLow  int64 `db:"user_low" json:"user_low"`
+	UserHigh int64 `db:"user_high" json:"user_high"`
+}
+
+func (q *Queries) CreateDirectChat(ctx context.Context, arg CreateDirectChatParams) error {
+	_, err := q.db.Exec(ctx, createDirectChat, arg.ChatID, arg.UserLow, arg.UserHigh)
+	return err
+}
+
 const createMessage = `-- name: CreateMessage :one
 INSERT INTO messages (chat_id, sender_id, content)
 VALUES ($1, $2, $3)
@@ -76,32 +92,14 @@ func (q *Queries) CreateMessage(ctx context.Context, arg CreateMessageParams) (M
 	return i, err
 }
 
-const findDirectChatsBetweenUsers = `-- name: FindDirectChatsBetweenUsers :one
-SELECT c.id, c.name, c.is_group, c.created_at, c.updated_at
-FROM chats c
-WHERE c.is_group = false
-  AND EXISTS (
-    SELECT 1 FROM chat_members cm1
-    WHERE cm1.chat_id = c.id AND cm1.user_id = $1
-  )
-  AND EXISTS (
-    SELECT 1 FROM chat_members cm2
-    WHERE cm2.chat_id = c.id AND cm2.user_id = $2
-  )
-  AND (
-    SELECT COUNT(*) FROM chat_members cm3
-    WHERE cm3.chat_id = c.id
-  ) = 2
+const getChatByID = `-- name: GetChatByID :one
+SELECT id, name, is_group, created_at, updated_at FROM chats
+WHERE id = $1
 LIMIT 1
 `
 
-type FindDirectChatsBetweenUsersParams struct {
-	UserID   int64 `db:"user_id" json:"user_id"`
-	UserID_2 int64 `db:"user_id_2" json:"user_id_2"`
-}
-
-func (q *Queries) FindDirectChatsBetweenUsers(ctx context.Context, arg FindDirectChatsBetweenUsersParams) (Chat, error) {
-	row := q.db.QueryRow(ctx, findDirectChatsBetweenUsers, arg.UserID, arg.UserID_2)
+func (q *Queries) GetChatByID(ctx context.Context, id int64) (Chat, error) {
+	row := q.db.QueryRow(ctx, getChatByID, id)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
@@ -113,14 +111,20 @@ func (q *Queries) FindDirectChatsBetweenUsers(ctx context.Context, arg FindDirec
 	return i, err
 }
 
-const getChatByID = `-- name: GetChatByID :one
-SELECT id, name, is_group, created_at, updated_at FROM chats
-WHERE id = $1
-LIMIT 1
+const getDirectChat = `-- name: GetDirectChat :one
+SELECT c.id, c.name, c.is_group, c.created_at, c.updated_at
+FROM chats c
+JOIN direct_chats d ON d.chat_id = c.id
+WHERE d.user_low = $1 AND d.user_high = $2
 `
 
-func (q *Queries) GetChatByID(ctx context.Context, id int64) (Chat, error) {
-	row := q.db.QueryRow(ctx, getChatByID, id)
+type GetDirectChatParams struct {
+	UserLow  int64 `db:"user_low" json:"user_low"`
+	UserHigh int64 `db:"user_high" json:"user_high"`
+}
+
+func (q *Queries) GetDirectChat(ctx context.Context, arg GetDirectChatParams) (Chat, error) {
+	row := q.db.QueryRow(ctx, getDirectChat, arg.UserLow, arg.UserHigh)
 	var i Chat
 	err := row.Scan(
 		&i.ID,
