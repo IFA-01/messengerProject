@@ -122,7 +122,17 @@ Backend:
 go test ./cmd/... ./internal/...
 ```
 
-The Go tests cover password hashing, JWT generation and validation, the auth middleware, JSON response helpers, and request validation in the handlers.
+The unit tests cover configuration, password hashing, JWT generation and validation, the auth middleware, JSON response helpers, and request validation in the handlers.
+
+Integration tests run against a real PostgreSQL and are skipped unless `TEST_DATABASE_URL` is set. Point it at a separate database with the migrations applied, never at your development database:
+
+```bash
+export TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/messenger_test?sslmode=disable"
+goose -dir sql/migrations postgres "$TEST_DATABASE_URL" up
+go test ./cmd/... ./internal/...
+```
+
+They cover what needs a database: concurrent requests creating exactly one chat per pair, rollback of a failed chat creation, duplicate registration, login failures being indistinguishable, and graceful shutdown finishing an in-flight request. Each test removes the rows it creates.
 
 Frontend:
 
@@ -135,7 +145,7 @@ npm run test:coverage
 
 The frontend tests cover routing and the protected route redirect, the login flow, chat titles, sign-out and the collapsible chat list on the messenger page, the API client, and chat helpers.
 
-GitHub Actions runs linting, both test suites, and the production build on every push and pull request.
+GitHub Actions runs linting, both test suites (the Go tests with the race detector and a PostgreSQL service for the integration tests), and the production build on every push and pull request.
 
 ## Regenerating database code
 
@@ -151,4 +161,3 @@ sqlc generate
 - Last message preview and sorting chats by activity
 - Token refresh
 - Docker Compose setup
-- Integration tests against a real PostgreSQL instance
